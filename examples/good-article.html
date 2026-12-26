@@ -1,0 +1,58 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Entity Graph Best Practices for Structured Data</title>
+  <link rel="canonical" href="https://example.org/guides/entity-graphs">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@graph": [
+      {
+        "@type": "Organization",
+        "@id": "https://example.org/#org",
+        "name": "Example Labs",
+        "url": "https://example.org",
+        "logo": "https://example.org/logo.png",
+        "sameAs": [
+          "https://github.com/example-labs",
+          "https://en.wikipedia.org/wiki/Example_Labs"
+        ]
+      },
+      {
+        "@type": "WebSite",
+        "@id": "https://example.org/#website",
+        "name": "Example Labs",
+        "url": "https://example.org",
+        "publisher": { "@id": "https://example.org/#org" }
+      },
+      {
+        "@type": "Person",
+        "@id": "https://example.org/#author",
+        "name": "Alex Rivera",
+        "url": "https://example.org/authors/alex",
+        "sameAs": ["https://github.com/alexrivera"]
+      },
+      {
+        "@type": "Article",
+        "@id": "https://example.org/guides/entity-graphs#article",
+        "headline": "Entity Graph Best Practices for Structured Data",
+        "datePublished": "2026-12-20T09:00:00Z",
+        "dateModified": "2026-12-26T12:00:00Z",
+        "image": "https://example.org/images/entity-graphs.png",
+        "author": { "@id": "https://example.org/#author" },
+        "publisher": { "@id": "https://example.org/#org" },
+        "isPartOf": { "@id": "https://example.org/#website" },
+        "mainEntityOfPage": "https://example.org/guides/entity-graphs"
+      }
+    ]
+  }
+  </script>
+</head>
+<body>
+  <article>
+    <h1>Entity Graph Best Practices for Structured Data</h1>
+    <p>Published by Alex Rivera at Example Labs.</p>
+  </article>
+</body>
+</html>

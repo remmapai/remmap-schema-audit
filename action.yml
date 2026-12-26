@@ -1,0 +1,38 @@
+name: "RemMap Schema Audit"
+description: "Offline structured-data, schema.org vocabulary, entity-graph, and visible-text alignment auditor for JSON-LD, Microdata, and RDFa with SARIF 2.1.0 output."
+author: "RemMap"
+branding:
+  icon: "check-circle"
+  color: "blue"
+inputs:
+  path:
+    description: "HTML file, JSON-LD file, or directory to audit"
+    required: true
+  fail-on:
+    description: "Minimum severity to fail CI: error, warning, info, none"
+    required: false
+    default: "error"
+  sarif-file:
+    description: "Optional path to write SARIF 2.1.0 report"
+    required: false
+    default: ""
+  baseline:
+    description: "Optional path to a baseline JSON file"
+    required: false
+    default: ""
+  changed-since:
+    description: "Optional git ref to audit only changed files"
+    required: false
+    default: ""
+runs:
+  using: "composite"
+  steps:
+    - name: Run remmap-schema-audit
+      shell: bash
+      env:
+        INPUT_PATH: ${{ inputs.path }}
+        INPUT_FAIL_ON: ${{ inputs.fail-on }}
+        INPUT_SARIF_FILE: ${{ inputs.sarif-file }}
+        INPUT_BASELINE: ${{ inputs.baseline }}
+        INPUT_CHANGED_SINCE: ${{ inputs.changed-since }}
+      run: bash "${GITHUB_ACTION_PATH}/scripts/action-run.sh"

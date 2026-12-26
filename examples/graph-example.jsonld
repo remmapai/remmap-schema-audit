@@ -1,0 +1,31 @@
+{
+  "@context": "https://schema.org",
+  "@graph": [
+    {
+      "@type": "Organization",
+      "@id": "https://example.org/#org",
+      "name": "Example Org",
+      "url": "https://example.org",
+      "logo": "https://example.org/logo.png",
+      "sameAs": ["https://www.wikidata.org/wiki/Q42"]
+    },
+    {
+      "@type": "SoftwareApplication",
+      "@id": "https://example.org/#app",
+      "name": "Example CLI",
+      "applicationCategory": "DeveloperApplication",
+      "operatingSystem": "Linux, macOS, Windows",
+      "softwareVersion": "1.0.0",
+      "url": "https://example.org/cli",
+      "publisher": { "@id": "https://example.org/#org" },
+      "offers": {
+        "@type": "Offer",
+        "price": "0",
+        "priceCurrency": "USD",
+        "availability": "https://schema.org/InStock",
+        "url": "https://example.org/cli",
+        "priceValidUntil": "2027-12-31"
+      }
+    }
+  ]
+}

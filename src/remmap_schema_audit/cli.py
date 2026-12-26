@@ -22,6 +22,7 @@ from .fetcher import SSRFBlockedError
 from .mcp_server import run_stdio_server
 from .report import format_html, format_json, format_markdown, format_sarif, format_text
 from .rules import RULES
+from .snapshot import build_snapshot, diff_snapshots, format_diff_text, load_snapshot, write_snapshot
 
 _SEV_ORDER = {"none": 99, "error": 3, "warning": 2, "info": 1}
 
@@ -96,6 +97,21 @@ def _cmd_audit(args: argparse.Namespace) -> int:
         all_findings, n = filter_ignores(all_findings, directives)
         suppressed += n
 
+    diff: dict | None = None
+    if args.diff:
+        try:
+            diff = diff_snapshots(load_snapshot(Path(args.diff)), build_snapshot(results))
+        except Exception as exc:
+            sys.stderr.write(f"error: cannot diff snapshot {args.diff}: {exc}\n")
+            return 2
+
+    if args.snapshot:
+        try:
+            write_snapshot(Path(args.snapshot), results)
+        except OSError as exc:
+            sys.stderr.write(f"error: cannot write snapshot {args.snapshot}: {exc}\n")
+            return 2
+
     file_metas = [r.to_meta() for r in results]
 
     if args.format == "json":
@@ -109,10 +125,21 @@ def _cmd_audit(args: argparse.Namespace) -> int:
     else:
         rendered = format_text(all_findings, files=file_metas, baseline_suppressed=suppressed)
 
+    if diff is not None:
+        if args.format == "json":
+            payload = json.loads(rendered)
+            payload["diff"] = diff
+            rendered = json.dumps(payload, indent=2) + "\n"
+        elif args.format in ("text", "markdown"):
+            rendered = rendered.rstrip("\n") + "\n" + format_diff_text(diff)
+
     if args.output:
         Path(args.output).write_text(rendered, encoding="utf-8")
     else:
         sys.stdout.write(rendered)
+
+    if diff is not None and args.format in ("html", "sarif"):
+        sys.stderr.write(format_diff_text(diff))
 
     return 1 if _should_fail(all_findings, args.fail_on) else 0
 
@@ -140,9 +167,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_audit.add_argument("--write-baseline", help="Write current findings to a baseline JSON file.")
     p_audit.add_argument("--ignore", help="Path to an ignore file (plain text or JSON).")
     p_audit.add_argument("--changed-since", help="Only audit files changed since the given git ref.")
+    p_audit.add_argument("--snapshot", help="Write a snapshot of structured-data entities and findings to this JSON file.")
+    p_audit.add_argument("--diff", help="Compare this run against a previous --snapshot JSON file and report added, removed, and changed entities and new or resolved findings.")
     p_audit.set_defaults(func=_cmd_audit)
 
-    p_rules = sub.add_parser("list-rules", help="List all SCH001-SCH024 validation rules.")
+    p_rules = sub.add_parser("list-rules", help="List all SCH001-SCH029 validation rules.")
     p_rules.add_argument("--format", choices=["text", "json", "markdown"], default="text")
     p_rules.set_defaults(func=_cmd_list_rules)
 

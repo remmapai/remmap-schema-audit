@@ -80,7 +80,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "list_rules",
-        "description": "List all remmap-schema-audit validation rules (SCH001-SCH024).",
+        "description": "List all remmap-schema-audit validation rules (SCH001-SCH029).",
         "inputSchema": {"type": "object", "properties": {}},
     },
 ]

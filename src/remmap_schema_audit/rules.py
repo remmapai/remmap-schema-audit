@@ -1,4 +1,4 @@
-"""Rule catalog (SCH001-SCH024) and deterministic validation engine."""
+"""Rule catalog (SCH001-SCH029) and deterministic validation engine."""
 
 from __future__ import annotations
 
@@ -8,6 +8,14 @@ import urllib.parse
 from typing import Any
 
 from .model import Entity, Finding, PageExtraction, Rule
+from .security import (
+    find_html_payload,
+    find_impersonation,
+    find_obfuscation,
+    find_prompt_injection,
+    find_script_breakouts,
+    iter_strings,
+)
 from .vocabulary import (
     AUTHORITATIVE_SAMEAS_DOMAINS,
     CURRENCY_PROPERTIES,
@@ -215,6 +223,46 @@ RULES: dict[str, Rule] = {
         description="WebPage or Article url / mainEntityOfPage does not match the HTML <link rel='canonical'> URL.",
         remediation="Align structured-data url and mainEntityOfPage with the page's canonical URL.",
     ),
+    "SCH025": Rule(
+        id="SCH025",
+        severity="error",
+        category="security",
+        title="Prompt-injection directive in structured data",
+        description="A JSON-LD, Microdata, or RDFa string value contains indirect prompt-injection or agent-hijacking text (instruction overrides, system-prompt references, exfiltration or tool-call directives, markdown-image exfiltration URLs) or invisible zero-width/bidirectional Unicode obfuscation.",
+        remediation="Remove instruction-like or invisible-Unicode content from structured-data values and treat the page as potentially tampered with; AI crawlers and agents may ingest these fields verbatim.",
+    ),
+    "SCH026": Rule(
+        id="SCH026",
+        severity="error",
+        category="security",
+        title="Hidden DOM content with prompt injection or cloaked structured data",
+        description="An element hidden from users (display:none, visibility:hidden, opacity:0, aria-hidden, hidden attribute, off-screen positioning, tiny font, or a hiding stylesheet rule) contains prompt-injection text, invisible Unicode obfuscation, or Microdata/RDFa text that does not appear in visible page text.",
+        remediation="Remove hidden instruction text and ensure structured-data content hidden from users matches what visitors can see.",
+    ),
+    "SCH027": Rule(
+        id="SCH027",
+        severity="warning",
+        category="security",
+        title="Possible brand impersonation via cross-domain identity links",
+        description="An Organization, Corporation, FinancialService, BankOrCreditUnion, WebSite, or related entity declares url, sameAs, logo, or publisher on a domain unrelated to the page host, which is a common pattern on phishing and brand-impersonation pages.",
+        remediation="Verify the page legitimately represents the referenced organization; identity URLs, sameAs profiles, logos, and publishers should belong to the site owner or its known properties.",
+    ),
+    "SCH028": Rule(
+        id="SCH028",
+        severity="error",
+        category="security",
+        title="HTML or JavaScript payload in JSON-LD string",
+        description="A JSON-LD string value contains raw HTML, inline event handlers, or javascript: URLs (for example <img onerror=...>, <svg onload=...>, or <script>), which can execute if the value is rendered unsafely.",
+        remediation="Store plain text in JSON-LD string fields and HTML-escape structured-data values before inserting them into pages.",
+    ),
+    "SCH029": Rule(
+        id="SCH029",
+        severity="error",
+        category="security",
+        title="</script> breakout attempt in JSON-LD",
+        description="A JSON-LD block contains a literal </script> sequence that terminates the embedding <script> element early, or a JSON-LD string value contains a </script> sequence that would break out if re-embedded without escaping.",
+        remediation="Escape '</' as '<\\/' inside JSON-LD so the sequence cannot close the <script> element, and investigate the page for injected markup.",
+    ),
 }
 
 _ISO_DATE_RE = re.compile(
@@ -359,7 +407,7 @@ def _make_finding(
 
 
 def validate_extraction(extraction: PageExtraction) -> list[Finding]:
-    """Run all SCH001-SCH024 checks on a PageExtraction."""
+    """Run all SCH001-SCH029 checks on a PageExtraction."""
     findings: list[Finding] = []
     source = extraction.source
 
@@ -369,6 +417,12 @@ def validate_extraction(extraction: PageExtraction) -> list[Finding]:
             findings.append(_make_finding("SCH001", source, issue.line, issue.message))
         elif issue.code == "EMPTY_BLOCK":
             findings.append(_make_finding("SCH022", source, issue.line, issue.message))
+
+    # Security checks that do not require successfully parsed entities (SCH026, SCH029)
+    _check_hidden_dom(extraction, findings)
+    breakouts = find_script_breakouts(extraction)
+    for line, msg in breakouts:
+        findings.append(_make_finding("SCH029", source, line, msg))
 
     entities = extraction.entities
     if not entities:
@@ -734,7 +788,102 @@ def validate_extraction(extraction: PageExtraction) -> list[Finding]:
     if extraction.visible_text:
         _check_visible_text_alignment(extraction, findings)
 
+    # 6. Structured-data content security checks (SCH025, SCH027, SCH028)
+    _check_structured_data_security(extraction, findings)
+
     return findings
+
+
+def _check_hidden_dom(extraction: PageExtraction, findings: list[Finding]) -> None:
+    source = extraction.source
+    visible_src = extraction.visible_text or ""
+    for hs in extraction.hidden_segments:
+        # opacity:0 / off-screen / tiny-font text is still collected as "visible" by the
+        # alignment extractor; remove hidden segments so cloaked text cannot match itself.
+        if hs.text and hs.text in visible_src:
+            visible_src = visible_src.replace(hs.text, " ")
+    visible_norm = _norm_text(visible_src)
+    for seg in extraction.hidden_segments:
+        reasons: list[str] = []
+        injections = find_prompt_injection(seg.text)
+        if injections:
+            reasons.append("prompt-injection content (" + "; ".join(injections) + ")")
+        obf = find_obfuscation(seg.text)
+        if obf and len(seg.text) >= 12:
+            reasons.append("invisible " + " and ".join(obf))
+        payloads = find_html_payload(seg.text)
+        if payloads and ("<" in seg.text):
+            reasons.append("HTML/JavaScript payload (" + "; ".join(payloads) + ")")
+        if seg.structured and not injections:
+            seg_norm = _norm_text(seg.text)
+            if len(seg_norm) >= 20 and not _text_contains(visible_norm, seg.text):
+                reasons.append("cloaked structured-data text not present in visible page text")
+        if reasons:
+            findings.append(
+                _make_finding(
+                    "SCH026",
+                    source,
+                    seg.line,
+                    f"Hidden <{seg.tag or 'element'}> ({seg.reason}) contains " + "; ".join(reasons) + f": {_sec_snippet(seg.text)!r}.",
+                )
+            )
+
+
+def _sec_snippet(text: str, limit: int = 90) -> str:
+    s = re.sub(r"\s+", " ", text).strip()
+    s = "".join(c if c.isprintable() else f"\\u{ord(c):04x}" for c in s)
+    return s if len(s) <= limit else s[: limit - 3] + "..."
+
+
+def _check_structured_data_security(extraction: PageExtraction, findings: list[Finding]) -> None:
+    source = extraction.source
+    seen: set[tuple[str, int, str, str]] = set()
+    for ent in extraction.entities:
+        for prop, vals in ent.properties.items():
+            for v in vals:
+                # Nested entities are separate entries in extraction.entities and are checked there.
+                if isinstance(v, Entity):
+                    continue
+                for s in iter_strings(v):
+                    injections = find_prompt_injection(s)
+                    obf = find_obfuscation(s)
+                    if injections or (obf and len(s) >= 12):
+                        parts = []
+                        if injections:
+                            parts.append("; ".join(injections))
+                        if obf:
+                            parts.append("invisible " + " and ".join(obf))
+                        key = ("SCH025", ent.line, prop, s)
+                        if key not in seen:
+                            seen.add(key)
+                            findings.append(
+                                _make_finding(
+                                    "SCH025",
+                                    source,
+                                    ent.line,
+                                    f"{ent.format} property '{prop}' contains " + "; ".join(parts) + f": {_sec_snippet(s)!r}.",
+                                    entity=ent,
+                                    property_name=prop,
+                                )
+                            )
+                    if ent.format == "json-ld":
+                        payloads = [p for p in find_html_payload(s)]
+                        if payloads:
+                            key = ("SCH028", ent.line, prop, s)
+                            if key not in seen:
+                                seen.add(key)
+                                findings.append(
+                                    _make_finding(
+                                        "SCH028",
+                                        source,
+                                        ent.line,
+                                        f"JSON-LD property '{prop}' contains " + "; ".join(payloads) + f": {_sec_snippet(s)!r}.",
+                                        entity=ent,
+                                        property_name=prop,
+                                    )
+                                )
+    for ent, prop, _url, msg in find_impersonation(extraction):
+        findings.append(_make_finding("SCH027", source, ent.line, msg, entity=ent, property_name=prop))
 
 
 def _check_rating_bounds(ent: Entity, source: str, findings: list[Finding]) -> None:

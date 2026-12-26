@@ -50,6 +50,27 @@ class ParseIssue:
 
 
 @dataclass
+class HiddenSegment:
+    """Text found inside a hidden DOM container (CSS/attribute/off-screen hiding)."""
+
+    line: int
+    text: str
+    reason: str
+    structured: bool = False  # container (or a descendant) carries Microdata/RDFa markup
+    tag: str = ""
+
+
+@dataclass
+class RawJSONLDBlock:
+    """Raw text of a <script type='application/ld+json'> block plus what follows its closing tag."""
+
+    line: int
+    raw: str
+    following: str = ""
+    closed: bool = True
+
+
+@dataclass
 class PageExtraction:
     """All structured-data entities, parse issues, and visible text from one document."""
 
@@ -62,6 +83,9 @@ class PageExtraction:
     jsonld_blocks: int = 0
     microdata_items: int = 0
     rdfa_items: int = 0
+    hidden_segments: list[HiddenSegment] = field(default_factory=list)
+    raw_jsonld_blocks: list[RawJSONLDBlock] = field(default_factory=list)
+    raw_text: str = ""
 
 
 @dataclass(frozen=True)

@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from html.parser import HTMLParser
 from typing import Any
 
-from .model import Entity, PageExtraction, ParseIssue
+from .model import Entity, HiddenSegment, PageExtraction, ParseIssue, RawJSONLDBlock
 from .vocabulary import normalize_type_name
 
 VOID_ELEMENTS: frozenset[str] = frozenset(
@@ -25,6 +25,61 @@ INVISIBLE_TAGS: frozenset[str] = frozenset(
 _HIDDEN_STYLE_RE = re.compile(
     r"(?:display\s*:\s*none|visibility\s*:\s*hidden)", re.IGNORECASE
 )
+
+
+# Additional cloaking techniques tracked for hidden-DOM security checks (kept separate so
+# visible-text alignment behaviour is unchanged).
+_CLOAK_STYLE_RES: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"display\s*:\s*none", re.I), "display:none"),
+    (re.compile(r"visibility\s*:\s*hidden", re.I), "visibility:hidden"),
+    (re.compile(r"opacity\s*:\s*0(?:\.0+)?\s*(?:!important)?\s*(?:;|$)", re.I), "opacity:0"),
+    (re.compile(r"font-size\s*:\s*0(?:\.0+)?(?:px|em|rem|pt|%)?\s*(?:!important)?\s*(?:;|$)", re.I), "font-size:0"),
+    (re.compile(r"(?:left|top|right|bottom)\s*:\s*-\d{3,}(?:\.\d+)?(?:px|em|rem|vw|vh|%)?", re.I), "off-screen positioning"),
+    (re.compile(r"text-indent\s*:\s*-\d{3,}", re.I), "off-screen text-indent"),
+    (re.compile(r"clip\s*:\s*rect\(\s*0(?:px)?[\s,]+0(?:px)?[\s,]+0(?:px)?[\s,]+0(?:px)?\s*\)", re.I), "clip:rect(0,0,0,0)"),
+    (re.compile(r"clip-path\s*:\s*inset\(\s*(?:50|100)%", re.I), "clip-path inset"),
+    (re.compile(r"transform\s*:\s*scale\(\s*0(?:\.0+)?\s*\)", re.I), "transform:scale(0)"),
+)
+
+_STYLE_BLOCK_RE = re.compile(r"<style\b[^>]*>(.*?)</style\s*>", re.I | re.S)
+_CSS_RULE_RE = re.compile(r"([^{}]+)\{([^{}]*)\}")
+_SIMPLE_SELECTOR_RE = re.compile(r"^(?:([a-zA-Z][\w-]*|\*))?(?:\.([\w-]+)|#([\w-]+))?$")
+
+
+def _cloak_reason(tag: str, attrs: dict[str, str | None]) -> str | None:
+    """Return a human-readable reason if the element hides its content from users."""
+    if "hidden" in attrs:
+        return "hidden attribute"
+    if (attrs.get("aria-hidden") or "").strip().lower() == "true":
+        return 'aria-hidden="true"'
+    style = attrs.get("style") or ""
+    if style:
+        for rx, label in _CLOAK_STYLE_RES:
+            if rx.search(style):
+                return f"inline style {label}"
+    if tag == "dialog" and "open" not in attrs:
+        return "closed <dialog>"
+    return None
+
+
+def collect_hidden_css_selectors(html: str) -> dict[str, str]:
+    """Collect simple selectors (tag, .class, #id, tag.class) hidden by <style> rules."""
+    hidden: dict[str, str] = {}
+    for block in _STYLE_BLOCK_RE.findall(html):
+        block = re.sub(r"/\*.*?\*/", "", block, flags=re.S)
+        for selectors, decls in _CSS_RULE_RE.findall(block):
+            reason = None
+            for rx, label in _CLOAK_STYLE_RES:
+                if rx.search(decls):
+                    reason = label
+                    break
+            if not reason:
+                continue
+            for sel in selectors.split(","):
+                sel = sel.strip()
+                if sel and _SIMPLE_SELECTOR_RE.match(sel):
+                    hidden[sel.lower()] = f"stylesheet rule {sel} ({reason})"
+    return hidden
 
 
 def _is_hidden_attrs(attrs: dict[str, str | None]) -> bool:
@@ -231,6 +286,7 @@ def extract_jsonld_text(text: str, source: str, *, start_line: int = 1, block_in
         parent_id=None,
         out_entities=result.entities,
     )
+    result.raw_text = text
     return result
 
 
@@ -242,6 +298,9 @@ class _ElemFrame:
     hidden: bool
     invisible_tag: bool
     text_parts: list[str] = field(default_factory=list)
+    cloak_reason: str | None = None
+    cloak_parts: list[str] = field(default_factory=list)
+    cloak_structured: bool = False
     microdata_entity: Entity | None = None
     microdata_props: list[str] = field(default_factory=list)
     microdata_parent: Entity | None = None
@@ -269,6 +328,8 @@ class _StructuredHTMLParser(HTMLParser):
         # For microdata itemref resolution: id -> list of (prop_name, value)
         self._id_props: dict[str, list[tuple[str, Any]]] = {}
         self._pending_itemrefs: list[tuple[Entity, list[str]]] = []
+        self._hidden_css: dict[str, str] = {}
+        self._in_style = False
 
     def _current_microdata_entity(self) -> Entity | None:
         for frame in reversed(self._stack):
@@ -294,10 +355,28 @@ class _StructuredHTMLParser(HTMLParser):
                 return True
         return False
 
+    def _css_cloak_reason(self, tag: str, attrs: dict[str, str | None]) -> str | None:
+        if not self._hidden_css:
+            return None
+        classes = (attrs.get("class") or "").lower().split()
+        elem_id = (attrs.get("id") or "").strip().lower()
+        candidates = [tag, "*"]
+        candidates += [f".{c}" for c in classes]
+        candidates += [f"{tag}.{c}" for c in classes]
+        if elem_id:
+            candidates += [f"#{elem_id}", f"{tag}#{elem_id}"]
+        for c in candidates:
+            if c in self._hidden_css:
+                return self._hidden_css[c]
+        return None
+
     def handle_starttag(self, tag: str, attrs_list: list[tuple[str, str | None]]) -> None:
         tag_l = tag.lower()
         attrs: dict[str, str | None] = {k.lower(): v for k, v in attrs_list}
         line, _ = self.getpos()
+
+        if tag_l == "style":
+            self._in_style = True
 
         # Canonical link
         if tag_l == "link":
@@ -383,6 +462,11 @@ class _StructuredHTMLParser(HTMLParser):
             line=line,
             hidden=_is_hidden_attrs(attrs),
             invisible_tag=tag_l in INVISIBLE_TAGS,
+            cloak_reason=(
+                None
+                if tag_l in INVISIBLE_TAGS or tag_l in ("html", "body")
+                else (_cloak_reason(tag_l, attrs) or self._css_cloak_reason(tag_l, attrs))
+            ),
             microdata_entity=md_entity,
             microdata_props=md_props if md_entity is None else [],
             microdata_parent=parent_md,
@@ -407,6 +491,11 @@ class _StructuredHTMLParser(HTMLParser):
         if self._in_jsonld:
             self._jsonld_parts.append(data)
             return
+        if not self._in_style and not any(f.tag in ("script", "style", "template", "noscript") for f in self._stack):
+            for idx in range(len(self._stack) - 1, -1, -1):
+                if self._stack[idx].cloak_reason:
+                    self._stack[idx].cloak_parts.append(data)
+                    break
         if self._in_title:
             self._title_parts.append(data)
         if not self._is_currently_invisible():
@@ -417,6 +506,8 @@ class _StructuredHTMLParser(HTMLParser):
 
     def handle_endtag(self, tag: str) -> None:
         tag_l = tag.lower()
+        if tag_l == "style":
+            self._in_style = False
         if tag_l == "title":
             self._in_title = False
         if tag_l == "script" and self._in_jsonld:
@@ -447,6 +538,29 @@ class _StructuredHTMLParser(HTMLParser):
 
     def _finalize_frame(self, frame: _ElemFrame) -> None:
         text = _clean_text(frame.text_parts)
+
+        if frame.cloak_reason:
+            cloak_text = _clean_text(frame.cloak_parts)
+            structured = frame.cloak_structured or bool(
+                frame.microdata_entity or frame.rdfa_entity or frame.microdata_props or frame.rdfa_props
+            )
+            if cloak_text:
+                self.result.hidden_segments.append(
+                    HiddenSegment(
+                        line=frame.line,
+                        text=cloak_text,
+                        reason=frame.cloak_reason,
+                        structured=structured,
+                        tag=frame.tag,
+                    )
+                )
+        elif frame.microdata_entity or frame.rdfa_entity or frame.microdata_props or frame.rdfa_props:
+            for anc in reversed(self._stack):
+                if anc is frame:
+                    continue
+                if anc.cloak_reason:
+                    anc.cloak_structured = True
+                    break
         elem_id = (frame.attrs.get("id") or "").strip()
 
         if frame.microdata_props:
@@ -480,9 +594,53 @@ class _StructuredHTMLParser(HTMLParser):
         return self.result
 
 
+_RAW_SCRIPT_OPEN_RE = re.compile(r"<script\b([^>]*)>", re.I)
+_RAW_SCRIPT_CLOSE_RE = re.compile(r"</script\b[^>]*>", re.I)
+_LDJSON_TYPE_RE = re.compile(
+    r"""type\s*=\s*(?:"application/ld\+json[^"]*"|'application/ld\+json[^']*'|application/ld\+json)""",
+    re.I,
+)
+
+
+def scan_raw_jsonld_blocks(html: str) -> list[RawJSONLDBlock]:
+    """Locate JSON-LD script blocks in raw HTML exactly as an HTML parser tokenizes them.
+
+    The HTML tokenizer ends a script at the first literal ``</script``, so a ``</script>``
+    placed inside a JSON string truncates the block; the text after that closing tag is kept
+    so breakout payloads can be recognised.
+    """
+    blocks: list[RawJSONLDBlock] = []
+    pos = 0
+    while True:
+        m = _RAW_SCRIPT_OPEN_RE.search(html, pos)
+        if not m:
+            break
+        if not _LDJSON_TYPE_RE.search(m.group(1)):
+            pos = m.end()
+            continue
+        line = html.count("\n", 0, m.start()) + 1
+        close = _RAW_SCRIPT_CLOSE_RE.search(html, m.end())
+        if not close:
+            blocks.append(RawJSONLDBlock(line=line, raw=html[m.end():], following="", closed=False))
+            break
+        blocks.append(
+            RawJSONLDBlock(
+                line=line,
+                raw=html[m.end():close.start()],
+                following=html[close.end():close.end() + 2000],
+            )
+        )
+        pos = close.end()
+    return blocks
+
+
 def extract_html(html: str, source: str) -> PageExtraction:
     """Extract JSON-LD, Microdata, RDFa Lite, and visible text from an HTML document."""
     parser = _StructuredHTMLParser(source)
+    parser._hidden_css = collect_hidden_css_selectors(html)
     parser.feed(html)
     parser.close()
-    return parser.finalize()
+    result = parser.finalize()
+    result.raw_jsonld_blocks = scan_raw_jsonld_blocks(html)
+    result.raw_text = html
+    return result

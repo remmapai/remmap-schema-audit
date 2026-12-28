@@ -1,3 +1,8 @@
+> **Archived — Consolidated into Flagship [`remmapai/remmap`](https://github.com/remmapai/remmap) (`v0.14.0+`)**
+>
+> All rules, detection logic, and capabilities from `remmap-schema-audit` are now built directly into the unified modular [`remmap`](https://github.com/remmapai/remmap) CLI and MCP server via `remmap schema-audit (network module)`.
+> Install once: `pip install remmap` or `brew install remmapai/tap/remmap`.
+
 # remmap-schema-audit
 
 Zero-dependency structured-data, `schema.org` vocabulary, `@id` entity-graph, and visible-text alignment auditor for **JSON-LD**, **HTML Microdata**, and **RDFa Lite**.
